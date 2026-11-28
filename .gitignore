@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+
+# Local Google OAuth credentials/tokens
+credentials*.json
+client_secret*.json
+token*.json
+
