@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { convert } from "html-to-text";
 
 const BASE64_URL_PATTERN = /^(?:[A-Za-z0-9_-]+={0,2})?$/;
 
@@ -125,6 +126,18 @@ function findBodyByMimeType(part: GmailPart, mimeType: string): string | null {
   return null;
 }
 
+function convertHtmlBodyToText(html: string): string {
+  return convert(html, {
+    wordwrap: false,
+    selectors: [
+      { selector: "a", options: { ignoreHref: true } },
+      { selector: "img", format: "skip" },
+    ],
+  })
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 function normalizeReceivedAt(
   internalDate: string | null | undefined,
   dateHeader: string,
@@ -160,6 +173,9 @@ export function normalizeGmailMessage(message: unknown): NormalizedEmail {
 
   const { id, threadId, internalDate, payload } = parsedMessage.data;
   const dateHeader = findHeader(payload.headers, "date");
+  const plainTextBody = findBodyByMimeType(payload, "text/plain");
+  const htmlBody =
+    plainTextBody === null ? findBodyByMimeType(payload, "text/html") : null;
 
   return {
     gmailMessageId: id,
@@ -167,6 +183,7 @@ export function normalizeGmailMessage(message: unknown): NormalizedEmail {
     subject: findHeader(payload.headers, "subject"),
     from: findHeader(payload.headers, "from"),
     receivedAt: normalizeReceivedAt(internalDate, dateHeader),
-    bodyText: findBodyByMimeType(payload, "text/plain") ?? "",
+    bodyText:
+      plainTextBody ?? (htmlBody === null ? "" : convertHtmlBodyToText(htmlBody)),
   };
 }

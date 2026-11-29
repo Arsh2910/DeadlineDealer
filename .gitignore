@@ -9,3 +9,6 @@ credentials*.json
 client_secret*.json
 token*.json
 
+# Local single-user Calendar state
+.deadline-dealer/
+

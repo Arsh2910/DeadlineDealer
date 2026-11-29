@@ -2,11 +2,25 @@ import "dotenv/config";
 import crypto from "node:crypto";
 import express from "express";
 import { google } from "googleapis";
-import { normalizeGmailMessage } from "./gmail/normalize-message.js";
+import { syncDeadlineToCalendar } from "./calendar/calendar-service.js";
+import { deriveExtractionDecision } from "./extraction/decision.js";
+import { extractDeadline } from "./extraction/extraction-service.js";
+import {
+  normalizeGmailMessage,
+  type NormalizedEmail,
+} from "./gmail/normalize-message.js";
 
 const app = express();
 const port = 3001;
+const realEmailExtractionEnabled =
+  process.env.ENABLE_REAL_EMAIL_EXTRACTION === "true";
 let expectedState = "";
+
+function isNormalizedEmail(
+  email: NormalizedEmail | null,
+): email is NormalizedEmail {
+  return email !== null;
+}
 
 const oauth2Client = new google.auth.OAuth2(
   process.env.GOOGLE_CLIENT_ID,
@@ -57,10 +71,15 @@ app.get("/oauth2/callback", async (req, res) => {
       version: "v1",
       auth: oauth2Client,
     });
+    const calendar = google.calendar({
+      version: "v3",
+      auth: oauth2Client,
+    });
 
     const result = await gmail.users.messages.list({
       userId: "me",
       maxResults: 5,
+      labelIds: ["INBOX"],
       q: "newer_than:7d",
     });
 
@@ -77,14 +96,7 @@ app.get("/oauth2/callback", async (req, res) => {
         });
 
         try {
-          const email = normalizeGmailMessage(message.data);
-
-          return {
-            id: email.gmailMessageId,
-            subject: email.subject,
-            receivedAt: email.receivedAt,
-            bodyCharacters: email.bodyText.length,
-          };
+          return normalizeGmailMessage(message.data);
         } catch (error) {
           console.error("Failed to normalize Gmail message", {
             messageId: id,
@@ -95,8 +107,89 @@ app.get("/oauth2/callback", async (req, res) => {
       }),
     );
 
-    console.log(emails.filter(Boolean));
-    res.send("Success. Check the terminal for five recent emails.");
+    const normalizedEmails = emails.filter(isNormalizedEmail);
+
+    console.log(
+      normalizedEmails.map((email) => ({
+        id: email.gmailMessageId,
+        subject: email.subject,
+        receivedAt: email.receivedAt,
+        bodyCharacters: email.bodyText.length,
+      })),
+    );
+
+    if (!realEmailExtractionEnabled) {
+      res.send(
+        "Success. Email bodies were normalized locally. Real-email AI extraction is disabled.",
+      );
+      return;
+    }
+
+    const extractionResults = [];
+
+    for (const email of normalizedEmails) {
+      if (!email.bodyText.trim()) {
+        extractionResults.push({
+          id: email.gmailMessageId,
+          subject: email.subject,
+          status: "SKIPPED_EMPTY_BODY",
+        });
+        continue;
+      }
+
+      try {
+        const extraction = await extractDeadline({
+          preferences: {
+            relevantCategories: [
+              "assignment",
+              "exam",
+              "internship",
+              "hackathon",
+              "scholarship",
+              "registration",
+              "university_event",
+            ],
+            blockedCategories: ["shopping"],
+          },
+          email: {
+            subject: email.subject,
+            body: email.bodyText,
+            receivedAt: email.receivedAt,
+            userTimezone: process.env.USER_TIMEZONE ?? "Asia/Kolkata",
+          },
+        });
+        const decision = deriveExtractionDecision(extraction);
+        const calendarSync = await syncDeadlineToCalendar({
+          calendar,
+          gmailMessageId: email.gmailMessageId,
+          extraction,
+          timezone: process.env.USER_TIMEZONE ?? "Asia/Kolkata",
+        });
+
+        extractionResults.push({
+          id: email.gmailMessageId,
+          subject: email.subject,
+          decision,
+          title: extraction.title,
+          type: extraction.type,
+          dueDatetime: extraction.due_datetime,
+          deadlineConfidence: extraction.deadline_confidence,
+          relevanceConfidence: extraction.relevance_confidence,
+          calendar: calendarSync,
+        });
+      } catch (error) {
+        extractionResults.push({
+          id: email.gmailMessageId,
+          subject: email.subject,
+          status: "PROCESSING_FAILED",
+          error: error instanceof Error ? error.message : "Unknown error",
+        });
+      }
+    }
+
+    console.log("AI extraction results:");
+    console.log(extractionResults);
+    res.send("Success. Check the terminal for AI extraction decisions.");
   } catch (error) {
     console.error(error);
     res.status(500).send("Google connection failed");

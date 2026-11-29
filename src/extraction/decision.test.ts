@@ -26,5 +26,27 @@ describe("deriveExtractionDecision", () => {
       "REJECT",
     );
   });
+
+  it("does not automatically create a new event for an extension", () => {
+    expect(deriveExtractionDecision(extractionFixtures[3]!.expected)).toBe(
+      "NEEDS_REVIEW",
+    );
+  });
+
+  it("does not automatically create a new event for a cancellation", () => {
+    expect(deriveExtractionDecision(extractionFixtures[4]!.expected)).toBe(
+      "NEEDS_REVIEW",
+    );
+  });
+
+  it("requires review when a relevant deadline has no resolved instant", () => {
+    expect(
+      deriveExtractionDecision({
+        ...extractionFixtures[0]!.expected,
+        due_datetime: null,
+        ambiguity_reason: "The exact time is unclear.",
+      }),
+    ).toBe("NEEDS_REVIEW");
+  });
 });
 

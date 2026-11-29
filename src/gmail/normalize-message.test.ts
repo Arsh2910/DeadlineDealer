@@ -92,6 +92,25 @@ describe("normalizeGmailMessage", () => {
     expect(message.bodyText).toBe("Plain body");
   });
 
+  it("converts an HTML-only body into readable text", () => {
+    const message = normalizeGmailMessage({
+      id: "message-html",
+      payload: {
+        mimeType: "text/html",
+        body: {
+          data: Buffer.from(
+            "<html><body><h1>Assignment</h1><p>Submit by <strong>Friday</strong>.</p><script>ignoreMe()</script></body></html>",
+          ).toString("base64url"),
+        },
+      },
+    });
+
+    expect(message.bodyText).toContain("ASSIGNMENT");
+    expect(message.bodyText).toContain("Submit by Friday.");
+    expect(message.bodyText).not.toContain("ignoreMe");
+    expect(message.bodyText).not.toContain("<strong>");
+  });
+
   it("does not use a text attachment as the email body", () => {
     const message = normalizeGmailMessage({
       id: "message-3",
