@@ -1,5 +1,13 @@
 # Design decisions
 
+## 2026-11-29: Configurable AI provider
+
+- Use local Ollama with `qwen3.5:4b` by default for private, quota-free development.
+- Keep Gemini available through `AI_PROVIDER=gemini` without changing callers.
+- Require both providers to return the same JSON schema and pass the same Zod validation.
+
+Why: provider selection should not leak into Gmail or Calendar code. Ollama avoids sending development email text to a cloud model, while the optional Gemini path remains useful for later quality comparisons and deployment.
+
 ## 2026-11-29: Gmail body normalization
 
 - Prefer `text/plain` MIME parts.

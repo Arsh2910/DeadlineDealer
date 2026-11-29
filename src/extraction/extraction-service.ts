@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import { z } from "zod";
 import {
   deadlineExtractionSchema,
   type DeadlineExtraction,
@@ -91,6 +92,38 @@ Classification rules:
 - source_quote must be a short verbatim excerpt that supports the extraction.
 - For non-deadlines, all deadline detail fields must be null.`;
 
+const ollamaResponseSchema = z.object({
+  message: z.object({
+    content: z.string().min(1),
+  }),
+});
+
+function getPositiveNumber(name: string, fallback: number): number {
+  const value = Number(process.env[name] ?? fallback);
+
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error(`${name} must be a positive number`);
+  }
+
+  return value;
+}
+
+function parseExtraction(content: string, provider: string): DeadlineExtraction {
+  let parsedContent: unknown;
+
+  try {
+    parsedContent = JSON.parse(content);
+  } catch {
+    throw new Error(`${provider} returned invalid JSON`);
+  }
+
+  return deadlineExtractionSchema.parse(parsedContent);
+}
+
+function buildInput(input: DeadlineExtractionInput): string {
+  return `Input data:\n${JSON.stringify(input, null, 2)}`;
+}
+
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
 
@@ -101,13 +134,13 @@ function getGeminiClient() {
   return new GoogleGenAI({ apiKey });
 }
 
-export async function extractDeadline(
+async function extractWithGemini(
   input: DeadlineExtractionInput,
 ): Promise<DeadlineExtraction> {
   const interaction = await getGeminiClient().interactions.create(
     {
       model: process.env.GEMINI_MODEL ?? "gemini-3.8-flash",
-      input: `${systemPrompt}\n\nInput data:\n${JSON.stringify(input, null, 2)}`,
+      input: `${systemPrompt}\n\n${buildInput(input)}`,
       response_format: {
         type: "text",
         mime_type: "application/json",
@@ -115,7 +148,7 @@ export async function extractDeadline(
       },
     },
     {
-      timeout_ms: Number(process.env.GEMINI_TIMEOUT_MS ?? 45_000),
+      timeout_ms: getPositiveNumber("GEMINI_TIMEOUT_MS", 45_000),
     },
   );
 
@@ -125,13 +158,63 @@ export async function extractDeadline(
     throw new Error("Gemini returned an empty extraction response");
   }
 
-  let parsedContent: unknown;
+  return parseExtraction(content, "Gemini");
+}
 
-  try {
-    parsedContent = JSON.parse(content);
-  } catch {
-    throw new Error("Gemini returned invalid JSON");
+async function extractWithOllama(
+  input: DeadlineExtractionInput,
+): Promise<DeadlineExtraction> {
+  const baseUrl = (process.env.OLLAMA_BASE_URL ?? "http://127.0.0.1:11434")
+    .replace(/\/+$/, "");
+  const response = await fetch(`${baseUrl}/api/chat`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      model: process.env.OLLAMA_MODEL ?? "qwen3.5:4b",
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: buildInput(input) },
+      ],
+      stream: false,
+      think: false,
+      format: responseSchema,
+      options: {
+        temperature: 0,
+        num_predict: getPositiveNumber("OLLAMA_NUM_PREDICT", 512),
+      },
+    }),
+    signal: AbortSignal.timeout(
+      getPositiveNumber("OLLAMA_TIMEOUT_MS", 120_000),
+    ),
+  });
+
+  if (!response.ok) {
+    const details = (await response.text()).slice(0, 300);
+    throw new Error(
+      `Ollama request failed (${response.status}): ${details || response.statusText}`,
+    );
   }
 
-  return deadlineExtractionSchema.parse(parsedContent);
+  const envelope = ollamaResponseSchema.parse(await response.json());
+  return parseExtraction(envelope.message.content, "Ollama");
+}
+
+export async function extractDeadline(
+  input: DeadlineExtractionInput,
+): Promise<DeadlineExtraction> {
+  const provider = (process.env.AI_PROVIDER ?? "ollama").toLowerCase();
+
+  if (provider === "ollama") {
+    return extractWithOllama(input);
+  }
+
+  if (provider === "gemini") {
+    return extractWithGemini(input);
+  }
+
+  throw new Error(
+    `Unsupported AI_PROVIDER '${provider}'. Use 'ollama' or 'gemini'.`,
+  );
 }
