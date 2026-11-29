@@ -2,8 +2,10 @@ import "dotenv/config";
 import crypto from "node:crypto";
 import express from "express";
 import { google } from "googleapis";
+import { normalizeGmailMessage } from "./gmail/normalize-message.js";
 
 const app = express();
+const port = 3001;
 let expectedState = "";
 
 const oauth2Client = new google.auth.OAuth2(
@@ -71,18 +73,25 @@ app.get("/oauth2/callback", async (req, res) => {
         const message = await gmail.users.messages.get({
           userId: "me",
           id,
-          format: "metadata",
-          metadataHeaders: ["Subject", "From", "Date"],
+          format: "full",
         });
 
-        const headers = message.data.payload?.headers ?? [];
+        try {
+          const email = normalizeGmailMessage(message.data);
 
-        return {
-          id,
-          subject: headers.find((h) => h.name === "Subject")?.value,
-          from: headers.find((h) => h.name === "From")?.value,
-          date: headers.find((h) => h.name === "Date")?.value,
-        };
+          return {
+            id: email.gmailMessageId,
+            subject: email.subject,
+            receivedAt: email.receivedAt,
+            bodyCharacters: email.bodyText.length,
+          };
+        } catch (error) {
+          console.error("Failed to normalize Gmail message", {
+            messageId: id,
+            error: error instanceof Error ? error.message : "Unknown error",
+          });
+          return null;
+        }
       }),
     );
 
@@ -94,6 +103,6 @@ app.get("/oauth2/callback", async (req, res) => {
   }
 });
 
-app.listen(3000, () => {
-  console.log("Open http://localhost:3000");
+app.listen(port, () => {
+  console.log(`Open http://localhost:${port}`);
 });
