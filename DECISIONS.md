@@ -1,5 +1,23 @@
 # Design decisions
 
+## 2026-11-29: Personal local MVP scope
+
+- SQLite via Node 24's built-in `node:sqlite`, replacing the planned PostgreSQL/Redis stack for this single-process version.
+- A persisted paginated inbox scan window plus message-ID uniqueness replaces Pub/Sub/history cursors for now. Scanning and worker state survive restart; external calls remain outside SQLite transactions.
+- Store extraction before Calendar writes. Deterministic IDs let a crashed delivery replay safely, and extraction is reused on delivery retries.
+- Review changes explicitly select an existing Calendar deadline. Extensions and cancellations never select targets automatically.
+- Server-rendered review forms keep the frontend small. Bind only to loopback; use escaped content, same-site OAuth state cookie, one-time expiring OAuth state, and CSRF tokens for mutations.
+- User approved completing the remaining local MVP in one implementation pass, superseding the earlier handwritten/single-slice build sequence. Cloud deployment and multiple users remain out of scope.
+
+## 2026-11-29: Encrypted local OAuth token storage
+
+- Store the single-user proof-of-concept credentials in an ignored local file encrypted with AES-256-GCM.
+- Supply the 32-byte encryption key separately through `TOKEN_ENCRYPTION_KEY`.
+- Treat missing storage as disconnected, but fail loudly for corrupt data or a wrong key.
+- Keep OAuth callback and inbox synchronization as separate routes so a stored refresh token can be reused after restart.
+
+Why: a refresh token is a long-lived secret and must not be committed or stored as plaintext. AES-GCM supplies both confidentiality and tamper detection. The storage interface can later be replaced by a PostgreSQL implementation without changing Gmail processing.
+
 ## 2026-11-29: Configurable AI provider
 
 - Use local Ollama with `qwen3.5:4b` by default for private, quota-free development.

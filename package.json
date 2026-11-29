@@ -4,9 +4,10 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "tsx watch src/server.ts",
-    "start": "tsx src/server.ts",
+    "dev": "tsx watch src/gmail-reader.ts",
+    "start": "tsx src/gmail-reader.ts",
     "gmail": "tsx src/gmail-reader.ts",
+    "token:key": "tsx src/auth/generate-token-encryption-key.ts",
     "extract": "tsx src/deadline-extractor.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
