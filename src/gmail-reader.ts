@@ -125,10 +125,18 @@ app.get("/oauth2/callback", async (req, res) => {
       return;
     }
 
+    res.send(
+      `Google connected. Processing ${normalizedEmails.length} email(s) in the background; check the terminal for progress.`,
+    );
+
+    console.log(`Starting AI extraction for ${normalizedEmails.length} email(s)...`);
     const extractionResults = [];
 
-    for (const email of normalizedEmails) {
+    for (const [index, email] of normalizedEmails.entries()) {
+      const progress = `[${index + 1}/${normalizedEmails.length}]`;
+
       if (!email.bodyText.trim()) {
+        console.log(`${progress} Skipped empty message ${email.gmailMessageId}`);
         extractionResults.push({
           id: email.gmailMessageId,
           subject: email.subject,
@@ -138,6 +146,7 @@ app.get("/oauth2/callback", async (req, res) => {
       }
 
       try {
+        console.log(`${progress} Extracting message ${email.gmailMessageId}...`);
         const extraction = await extractDeadline({
           preferences: {
             relevantCategories: [
@@ -166,6 +175,10 @@ app.get("/oauth2/callback", async (req, res) => {
           timezone: process.env.USER_TIMEZONE ?? "Asia/Kolkata",
         });
 
+        console.log(
+          `${progress} Decision: ${decision}; Calendar: ${calendarSync.status}`,
+        );
+
         extractionResults.push({
           id: email.gmailMessageId,
           subject: email.subject,
@@ -178,6 +191,10 @@ app.get("/oauth2/callback", async (req, res) => {
           calendar: calendarSync,
         });
       } catch (error) {
+        console.error(`${progress} Processing failed`, {
+          messageId: email.gmailMessageId,
+          error: error instanceof Error ? error.message : "Unknown error",
+        });
         extractionResults.push({
           id: email.gmailMessageId,
           subject: email.subject,
@@ -189,10 +206,12 @@ app.get("/oauth2/callback", async (req, res) => {
 
     console.log("AI extraction results:");
     console.log(extractionResults);
-    res.send("Success. Check the terminal for AI extraction decisions.");
   } catch (error) {
     console.error(error);
-    res.status(500).send("Google connection failed");
+
+    if (!res.headersSent) {
+      res.status(500).send("Google connection failed");
+    }
   }
 });
 
