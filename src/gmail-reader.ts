@@ -14,7 +14,12 @@ const app = express();
 const port = 3001;
 const realEmailExtractionEnabled =
   process.env.ENABLE_REAL_EMAIL_EXTRACTION === "true";
+const gmailMaxResults = Number(process.env.GMAIL_MAX_RESULTS ?? 1);
 let expectedState = "";
+
+if (!Number.isInteger(gmailMaxResults) || gmailMaxResults < 1 || gmailMaxResults > 10) {
+  throw new Error("GMAIL_MAX_RESULTS must be an integer from 1 to 10");
+}
 
 function isNormalizedEmail(
   email: NormalizedEmail | null,
@@ -78,7 +83,7 @@ app.get("/oauth2/callback", async (req, res) => {
 
     const result = await gmail.users.messages.list({
       userId: "me",
-      maxResults: 5,
+      maxResults: gmailMaxResults,
       labelIds: ["INBOX"],
       q: "newer_than:7d",
     });
