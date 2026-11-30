@@ -2,6 +2,8 @@
 
 AI-assisted Gmail deadline extraction with PostgreSQL, a durable job queue and Google Calendar synchronization. A backend résumé project: runnable locally, with production-style boundaries and failure handling. It has not been operated as a public service.
 
+For a guided explanation, open [project-guide.html](project-guide.html) in a browser. It works offline and includes the architecture, database map, interactive failure simulation, source-reading route and a complexity review.
+
 ## Stack and tradeoffs
 
 - Node 24, TypeScript, Express 5, Zod.
