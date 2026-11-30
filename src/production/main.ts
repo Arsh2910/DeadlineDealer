@@ -4,6 +4,7 @@ import { googleFactory } from "./google.js";
 import { Pipeline } from "./service.js";
 import { startWorker } from "./runner.js";
 import { createApp } from "./app.js";
+import { startupError } from "./startup-error.js";
 
 async function main() {
   const config = configuration();
@@ -52,12 +53,7 @@ async function main() {
     void shutdown();
   });
 }
-void main().catch(() => {
-  console.error(
-    JSON.stringify({
-      event: "startup_failed",
-      message: "Check validated configuration, PostgreSQL and migrations.",
-    }),
-  );
+void main().catch((error: unknown) => {
+  console.error(JSON.stringify(startupError(error)));
   process.exitCode = 1;
 });
