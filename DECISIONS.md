@@ -1,5 +1,13 @@
 # Design decisions
 
+## 2026-11-30: PostgreSQL résumé backend
+
+User requested a production-style architecture for a résumé project without deployment/marketing. The default app now uses PostgreSQL via `pg` and SQL migrations; the SQLite prototype remains available as `npm run local`.
+
+Chose a PostgreSQL job table over Redis/BullMQ so message/cursor changes and enqueue operations share a transaction. Claims use `SKIP LOCKED`, renewable leases and lease-owner checks. Per-account advisory locks serialize external side effects, while independent accounts can run on separate workers. Direct SQL makes these concurrency boundaries explicit; Prisma would still require raw SQL for most queue claims.
+
+API and worker can run separately. Account-scoped sessions, encrypted database credentials, per-account calendars, Gmail history recovery, structured error codes, revision-checked review updates, Compose and real PostgreSQL integration tests replace the earlier single-process assumptions. Event delivery remains at least once; first calendar creation still has a crash window. Public hosting, Pub/Sub, operational readiness and provider policy verification are not claimed complete.
+
 ## 2026-11-29: Personal local MVP scope
 
 - SQLite via Node 24's built-in `node:sqlite`, replacing the planned PostgreSQL/Redis stack for this single-process version.

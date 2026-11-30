@@ -4,13 +4,19 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "dev": "tsx watch src/gmail-reader.ts",
-    "start": "tsx src/gmail-reader.ts",
-    "gmail": "tsx src/gmail-reader.ts",
+    "dev": "tsx watch src/production/main.ts --all",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/production/main.js",
+    "worker": "node dist/production/main.js --worker",
+    "worker:dev": "tsx src/production/main.ts --worker",
+    "db:migrate": "tsx src/production/main.ts --migrate",
+    "local": "tsx src/gmail-reader.ts",
+    "gmail": "tsx src/production/main.ts --all",
     "token:key": "tsx src/auth/generate-token-encryption-key.ts",
     "extract": "tsx src/deadline-extractor.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:watch": "vitest"
   },
   "keywords": [],
@@ -23,12 +29,14 @@
     "express": "^5.3.0",
     "googleapis": "^190.0.0",
     "html-to-text": "^10.0.1",
+    "pg": "^8.23.1",
     "zod": "^4.1.12"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/html-to-text": "^9.0.4",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^4.0.15"

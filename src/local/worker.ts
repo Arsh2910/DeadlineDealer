@@ -2,16 +2,11 @@ import type { gmail_v1, calendar_v3 } from 'googleapis';
 import { normalizeGmailMessage } from '../gmail/normalize-message.js';
 import { extractDeadline } from '../extraction/extraction-service.js';
 import { deadlineExtractionSchema, type DeadlineExtraction } from '../extraction/deadline-extraction.schema.js';
-import { deriveExtractionDecision } from '../extraction/decision.js';
 import { buildDeadlineEvent, ensureDeadlineCalendar, upsertDeadlineEvent } from '../calendar/calendar-service.js';
 import { LocalStore, type Item } from './store.js';
 
-export function safeDecision(extraction: DeadlineExtraction, now = Date.now()) {
-  const decision = deriveExtractionDecision(extraction);
-  if (decision === 'AUTO_ADD' && extraction.due_datetime &&
-      (Date.parse(extraction.due_datetime) <= now || Date.parse(extraction.due_datetime) > now + 366 * 86400000 || extraction.ambiguity_reason)) return 'NEEDS_REVIEW';
-  return decision;
-}
+import { safeDecision } from '../extraction/policy.js';
+export { safeDecision } from '../extraction/policy.js';
 
 export class InboxWorker {
   busy = false;

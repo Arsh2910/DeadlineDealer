@@ -2,6 +2,10 @@
 
 Instructions for the AI coding agent working in this repo. Read fully before every session.
 
+## Accepted scope update — 2026-11-30
+
+The user explicitly authorized a one-pass production-style résumé refactor. Current defaults are PostgreSQL with `pg` and SQL migrations, a PostgreSQL durable queue, and separate API/worker processes. The SQLite prototype remains under `npm run local`. Read README.md and DECISIONS.md for the current architecture; earlier Prisma/Redis/Pub/Sub plans below are historical proposals, not installed components. Do not deploy or market this project without a separate request.
+
 ## 1. Project summary
 
 An AI-powered email deadline tracker for students and busy people. The user connects Gmail once via Google OAuth 2.0. The system monitors incoming mail, uses an LLM to extract actionable deadlines (assignments, exams, internships, hackathons, registrations), validates and deduplicates them, stores them, and creates events in a dedicated Google Calendar with reminders 24 hours and 1 hour before the deadline. It handles extensions, cancellations, ambiguous dates and repeated announcements, and treats user privacy as a core feature.

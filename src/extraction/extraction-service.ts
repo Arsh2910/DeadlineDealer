@@ -192,9 +192,9 @@ async function extractWithOllama(
 
   if (!response.ok) {
     const details = (await response.text()).slice(0, 300);
-    throw new Error(
+    throw Object.assign(new Error(
       `Ollama request failed (${response.status}): ${details || response.statusText}`,
-    );
+    ), { status: response.status });
   }
 
   const envelope = ollamaResponseSchema.parse(await response.json());

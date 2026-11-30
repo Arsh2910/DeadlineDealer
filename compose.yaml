@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: deadline
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-deadline_local_only}
+      POSTGRES_DB: deadline_dealer
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deadline -d deadline_dealer"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  api:
+    build: .
+    profiles: [app]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://deadline:${POSTGRES_PASSWORD:-deadline_local_only}@postgres:5432/deadline_dealer
+      HOST: 0.0.0.0
+      PORT: 3001
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "dist/production/main.js"]
+    init: true
+    restart: unless-stopped
+  worker:
+    extends: api
+    ports: !reset []
+    command: ["node", "dist/production/main.js", "--worker"]
+volumes:
+  postgres_data:
