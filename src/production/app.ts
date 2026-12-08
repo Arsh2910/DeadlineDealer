@@ -13,6 +13,8 @@ import { googleTokenSchema } from "../auth/google-token.schema.js";
 import { transaction } from "./db.js";
 import { preferencesSchema, type Pipeline } from "./service.js";
 import { view } from "./view.js";
+import { loadMessages, loadDeadlines, loadHealth } from "./dashboard-data.js";
+import { suggestTargets } from "./matching.js";
 type Session = { account_id: string; csrf: string; token_hash: string };
 export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
   const app = express();
@@ -25,6 +27,12 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
   const rate = new Map<string, { count: number; reset: number }>();
   app.use((req, res, next) => {
     const requestId = randomUUID();
+    const started = performance.now();
+    res.once("finish", () => console.log(JSON.stringify({
+      event: "request_completed", requestId, method: req.method,
+      route: typeof req.route?.path === "string" ? req.route.path : "unmatched",
+      status: res.statusCode, durationMs: Math.round(performance.now() - started),
+    })));
     res.setHeader("X-Request-Id", requestId);
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -196,15 +204,10 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
     auth,
     async (_req, res) => {
       const s = res.locals.session as Session;
-      const [messages, deadlines, account] = await Promise.all([
-        pool.query(
-          "SELECT * FROM messages WHERE account_id=$1 ORDER BY created_at DESC,id LIMIT 100",
-          [s.account_id],
-        ),
-        pool.query(
-          "SELECT * FROM deadlines WHERE account_id=$1 ORDER BY due_at DESC LIMIT 100",
-          [s.account_id],
-        ),
+      const [messages, deadlines, health, account] = await Promise.all([
+        loadMessages(pool, s.account_id),
+        loadDeadlines(pool, s.account_id),
+        loadHealth(pool, s.account_id),
         pool.query(
           "SELECT connected,timezone,preferences FROM accounts WHERE id=$1",
           [s.account_id],
@@ -212,12 +215,15 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
       ]);
       res.send(
         view(
-          messages.rows,
-          deadlines.rows,
+          messages,
+          deadlines,
           s.csrf,
           account.rows[0].connected,
           config.ENABLE_REAL_EMAIL_EXTRACTION === "true",
           account.rows[0],
+          { health, filter: z.enum(["review", "attention", "processing", "all"]).catch("review").parse(_req.query.filter),
+            query: typeof _req.query.q === "string" ? _req.query.q.slice(0, 100) : "",
+            notice: _req.query.notice === "accepted" ? "Saved. Queued changes will appear in Calendar after processing." : _req.query.notice === "conflict" ? "The item changed or could not be approved. Check its current state, due time and chosen deadline, then try again." : undefined },
         ),
       );
     },
@@ -247,7 +253,8 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
   });
   app.get("/api/status", async (_req, res) => {
     const account = (res.locals.session as Session).account_id;
-    const [jobs, messages, workers] = await Promise.all([
+    const [health, jobs, messages, workers] = await Promise.all([
+      loadHealth(pool, account),
       pool.query(
         "SELECT status,count(*)::int AS count FROM jobs WHERE account_id=$1 GROUP BY status",
         [account],
@@ -261,11 +268,22 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
       ),
     ]);
     res.json({
+      health,
       processingEnabled: config.ENABLE_REAL_EMAIL_EXTRACTION === "true",
       recentWorkers: workers.rows[0].count,
       jobs: jobs.rows,
       messages: messages.rows,
     });
+  });
+  app.get("/api/messages/:id/suggestions", async (req, res) => {
+    const id = z.uuid().parse(req.params.id);
+    const account = (res.locals.session as Session).account_id;
+    const message = (await pool.query("SELECT extraction,subject,thread_id FROM messages WHERE id=$1 AND account_id=$2", [id, account])).rows[0];
+    if (!message) { res.status(404).json({ error: "NOT_FOUND" }); return; }
+    if (!["extension", "cancellation"].includes(message.extraction?.action)) { res.json({ items: [] }); return; }
+    const candidates = await loadDeadlines(pool, account);
+    res.json({ items: suggestTargets(message.extraction.title || message.subject, message.thread_id,
+      candidates.filter(d => d.status === "ACTIVE").map(d => ({ id: d.id, title: d.title, version: d.version ?? 1, thread_id: d.thread_id }))) });
   });
   const pagination = z.object({
     page: z.coerce.number().int().min(1).max(10000).default(1),
@@ -297,7 +315,7 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
   }
   const respond = (req: Request, res: Response) =>
     req.is("application/x-www-form-urlencoded")
-      ? res.redirect("/")
+      ? res.redirect("/?notice=accepted")
       : res.status(202).json({ accepted: true });
   app.post("/api/sync", async (req, res) => {
     if (config.ENABLE_REAL_EMAIL_EXTRACTION !== "true") {
@@ -309,21 +327,27 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
   });
   const review = z.object({
     choice: z.enum(["approve", "reject", "retry"]),
-    due: z.string().max(80).optional(),
+    due: z.union([z.iso.datetime({ offset: true }), z.literal("")]).optional(),
+    title: z.string().trim().min(1).max(160).optional(),
+    timezone: z.string().trim().min(1).max(64).optional(),
+    targetVersion: z.coerce.number().int().positive().optional(),
+    targetChoice: z.string().regex(/^[0-9a-f-]{36}:[1-9][0-9]{0,8}$/i).optional(),
     targetId: z.union([z.uuid(), z.literal("")]).optional(),
   });
   app.post("/api/messages/:id/review", async (req, res) => {
     const id = z.uuid().parse(req.params.id);
-    const input = review.parse(req.body);
+    const input = review.parse(req.body?.choice === "approve" ? req.body : { choice: req.body?.choice });
+    const [targetId, targetVersion] = input.targetChoice?.split(":") ?? [];
     try {
       await pipeline.review(
         (res.locals.session as Session).account_id,
         id,
-        input,
+        { ...input, targetId: targetId ? z.uuid().parse(targetId) : input.targetId, targetVersion: targetVersion ? Number(targetVersion) : input.targetVersion },
       );
       respond(req, res);
     } catch (error) {
       if (error instanceof z.ZodError) throw error;
+      if (req.is("application/x-www-form-urlencoded")) { res.redirect("/?notice=conflict"); return; }
       res.status(409).json({
         error: "REVIEW_CONFLICT",
         message:

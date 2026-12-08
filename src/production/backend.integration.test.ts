@@ -153,10 +153,10 @@ describe("PostgreSQL transaction and lease safety", () => {
     ).toBe(2);
   });
   it("applies migrations idempotently", async () => {
+    const before = (await pool.query("SELECT name FROM schema_migrations ORDER BY name")).rows;
     await migrate(pool);
-    expect((await pool.query("SELECT * FROM schema_migrations")).rowCount).toBe(
-      2,
-    );
+    expect((await pool.query("SELECT name FROM schema_migrations ORDER BY name")).rows).toEqual(before);
+    expect(before.some(row => row.name === "003_review_observability.sql")).toBe(true);
   });
   it("rolls back cursor updates and enqueued work together", async () => {
     await expect(
@@ -484,6 +484,7 @@ describe("review and tenant boundaries", () => {
     await pipeline.review(account, id, {
       choice: "approve",
       targetId: target.id,
+      targetVersion: target.version,
     });
     await runOne(pool, pipeline);
     expect(remove).toHaveBeenCalledWith({
@@ -567,6 +568,7 @@ describe("review and tenant boundaries", () => {
     await pipeline.review(account, updateMessage.id, {
       choice: "approve",
       targetId: target.id,
+      targetVersion: target.version,
     });
     await runOne(pool, pipeline);
     expect(insert.mock.calls[1]![0].requestBody.id).toBe(target.event_id);
@@ -601,7 +603,7 @@ describe("review and tenant boundaries", () => {
     );
     expect(() => decryptToken(encrypted, randomBytes(32))).toThrow();
   });
-  it("authenticates sessions, requires CSRF, and never lists another account’s data", async () => {
+  it("authenticates sessions, requires CSRF, and never lists another accountâ€™s data", async () => {
     const { pipeline } = setup();
     const appConfig = { ...config };
     const app = createApp(pool, appConfig, pipeline);
@@ -731,5 +733,65 @@ describe("review and tenant boundaries", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe("review assistance and operational status", () => {
+  it("reports successful sync time and queue state from PostgreSQL", async () => {
+    const { pipeline } = setup();
+    await ingest(pipeline);
+    const { loadHealth } = await import("./dashboard-data.js");
+    const health = await loadHealth(pool, account);
+    expect(health.lastSyncedAt).toBeInstanceOf(Date);
+    expect(health.queued).toBe(1);
+    expect(health.running).toBe(0);
+  });
+  it("requires an explicit current target revision and stores user edits before delivery", async () => {
+    const { pipeline, insert } = setup();
+    await ingest(pipeline);
+    await runOne(pool, pipeline);
+    await runOne(pool, pipeline);
+    const target = (await pool.query("SELECT * FROM deadlines WHERE account_id=$1", [account])).rows[0];
+    const id = randomUUID();
+    const change = { ...extraction, action: "extension", due_datetime: new Date(Date.now() + 20 * 86400000).toISOString() };
+    await pool.query("INSERT INTO messages(id,account_id,gmail_id,thread_id,status,extraction) VALUES($1,$2,'update','thread-1','REVIEW',$3)", [id, account, change]);
+    await expect(pipeline.review(account, id, { choice: "approve", targetId: target.id })).rejects.toThrow("Target changed");
+    await expect(pipeline.review(account, id, { choice: "approve", targetId: target.id, targetVersion: target.version - 1 })).rejects.toThrow("Target changed");
+    expect(insert).toHaveBeenCalledTimes(1);
+    await pipeline.review(account, id, { choice: "approve", targetId: target.id, targetVersion: target.version, title: "Confirmed assignment title", timezone: "Asia/Kolkata" });
+    await runOne(pool, pipeline);
+    expect(insert).toHaveBeenCalledTimes(2);
+    expect(insert.mock.calls[1]![0].requestBody.id).toBe(target.event_id);
+    expect((await pool.query("SELECT title FROM deadlines WHERE id=$1", [target.id])).rows[0].title).toBe("Confirmed assignment title");
+    expect((await pool.query("SELECT count(*)::int AS n FROM deadlines WHERE account_id=$1", [account])).rows[0].n).toBe(1);
+  });
+  it("serves tenant-scoped suggestions and supports corrected review forms", async () => {
+    const { pipeline } = setup();
+    await ingest(pipeline); await runOne(pool, pipeline); await runOne(pool, pipeline);
+    const target = (await pool.query("SELECT * FROM deadlines WHERE account_id=$1", [account])).rows[0];
+    const id = randomUUID();
+    await pool.query("INSERT INTO messages(id,account_id,gmail_id,thread_id,status,extraction) VALUES($1,$2,'review-form','thread-1','REVIEW',$3)", [id, account, { ...extraction, action: "extension" }]);
+    const outsider = randomUUID();
+    await pool.query("INSERT INTO accounts(id,google_sub) VALUES($1,$2)", [outsider, outsider]);
+    const foreignMessage = randomUUID();
+    await pool.query("INSERT INTO messages(id,account_id,gmail_id,status) VALUES($1,$2,'foreign','REVIEW')", [foreignMessage, outsider]);
+    const token = "review-session";
+    await pool.query("INSERT INTO sessions VALUES($1,$2,'review-csrf',now()+interval '1 day')", [hash(token), account]);
+    const httpConfig = { ...config };
+    const server = createApp(pool, httpConfig, pipeline).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    httpConfig.APP_ORIGIN = base;
+    const headers = { cookie: `dd_session=${token}` };
+    try {
+      const result = await (await fetch(`${base}/api/messages/${id}/suggestions`, { headers })).json();
+      expect(result.items.map((x: {id: string}) => x.id)).toEqual([target.id]);
+      expect((await fetch(`${base}/api/messages/${foreignMessage}/suggestions`, { headers })).status).toBe(404);
+      const body = new URLSearchParams({ csrf: "review-csrf", choice: "approve", title: "Reviewed DBMS title", due: new Date(Date.now() + 21 * 86400000).toISOString(), timezone: "Asia/Kolkata", targetChoice: `${target.id}:${target.version}` });
+      const response = await fetch(`${base}/api/messages/${id}/review`, { method: "POST", headers: { ...headers, origin: base }, body, redirect: "manual" });
+      expect(response.status).toBe(302);
+      expect(response.headers.get("location")).toContain("notice=accepted");
+      expect((await pool.query("SELECT extraction FROM messages WHERE id=$1", [id])).rows[0].extraction.title).toBe("Reviewed DBMS title");
+    } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
   });
 });

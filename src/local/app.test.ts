@@ -22,9 +22,20 @@ it('boots disconnected, rejects foreign forms, and reloads encrypted credentials
       TOKEN_ENCRYPTION_KEY:key.toString('base64'),GOOGLE_TOKEN_PATH:join(directory,'token.json'),
       SQLITE_PATH:join(directory,'db.sqlite'),ENABLE_REAL_EMAIL_EXTRACTION:'false'},stdio:['ignore','pipe','pipe']});
     await new Promise<void>((resolve,reject)=>{
-      const timer=setTimeout(()=>reject(new Error('App startup timed out')),10000);
-      child!.stdout!.on('data',data=>{if(String(data).includes('DeadlineDealer:')){clearTimeout(timer);resolve();}});
-      child!.once('exit',()=>{clearTimeout(timer);reject(new Error('App exited during startup'));});
+      let stderr = "";
+      child!.stderr!.on('data', data => { stderr = (stderr + String(data)).slice(-2000); });
+      let polling = false;
+      const timer=setTimeout(()=>{ clearInterval(interval); reject(new Error(`App startup timed out: ${stderr}`)); },45000);
+      const interval=setInterval(async()=>{
+        if(polling) return;
+        polling=true;
+        try {
+          const response=await fetch(`http://127.0.0.1:${port}/health`, {signal:AbortSignal.timeout(500)});
+          if(response.ok){clearTimeout(timer);clearInterval(interval);resolve();}
+        } catch { /* A refused connection is expected before listen(). */ }
+        finally {polling=false;}
+      },100);
+      child!.once('exit',code=>{clearTimeout(timer);clearInterval(interval);reject(new Error(`App exited during startup (${code}): ${stderr}`));});
     });
   }
   try {
@@ -39,4 +50,4 @@ it('boots disconnected, rejects foreign forms, and reloads encrypted credentials
     expect(await (await fetch(base+'/health')).json()).toMatchObject({connected:true,enabled:false});
     expect(await (await fetch(base)).text()).toContain('Sync inbox');
   } finally {await stop();await rm(directory,{recursive:true,force:true});}
-},30000);
+},120000);

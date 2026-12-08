@@ -11,4 +11,4 @@ token*.json
 
 # Local single-user Calendar state
 .deadline-dealer/
-
+reports/

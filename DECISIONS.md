@@ -57,3 +57,14 @@ Why: a dedicated calendar is easy to enable, hide or delete, while a short trans
 - Only `AUTO_ADD` decisions create events. Reviews, extensions and cancellations wait for later review and deadline-matching slices.
 
 Why: retrying the same email cannot create duplicate events. Extensions and cancellations need matching against an existing stored deadline before Calendar can safely update or remove anything.
+
+## 2026-12-08: Explainable review and honest extraction evaluation
+
+- Keep the existing PostgreSQL queue and server-rendered dashboard. Add review/history/error filters, editable extracted fields, local date formatting and actionable service recovery details rather than introducing a new frontend framework or monitoring stack.
+- Suggest account-scoped active deadline targets from title overlap and source Gmail thread. Conflicting numeric identifiers disqualify a candidate. A suggestion is not an identity claim: users explicitly choose a target and confirm its version before Calendar enqueueing.
+- Store last successful inbox sync only in the same transaction that durably records discovery and advances history. Store short decision explanations alongside extraction; full email bodies remain transient.
+- Add a separate synthetic read-only demo that imports no OAuth, database or extraction setup. It cannot mutate a real inbox or Calendar.
+- Separate deterministic reference replay from live-provider evaluation. Score actual decision/action/date/evidence outcomes, not model confidence equality. The small synthetic regression set cannot establish real-inbox accuracy.
+- Preserve the single-result extraction contract. Multiple independent deadlines are review cases, not silently complete multi-deadline extraction.
+- Use HTTP readiness with bounded startup diagnostics for the SQLite compatibility test rather than relying on a single stdout chunk and a short cold-start timeout.
+- Allow local PostgreSQL/test ports to be overridden when Windows reserves the defaults. Preserve existing named volumes.

@@ -13,7 +13,8 @@ import {
   deadlineExtractionSchema,
   type DeadlineExtraction,
 } from "../extraction/deadline-extraction.schema.js";
-import { safeDecision } from "../extraction/policy.js";
+import { decisionExplanation } from "./review-model.js";
+import { safeDecision, verifyExtractionEvidence } from "../extraction/policy.js";
 import {
   buildDeadlineEvent,
   upsertDeadlineEvent,
@@ -214,7 +215,7 @@ export class Pipeline {
     } else await bootstrap();
     await finish(this.pool, job, async (client) => {
       for (const id of ids) await discover(client, job.account_id, id);
-      await client.query("UPDATE accounts SET history_id=$2 WHERE id=$1", [
+      await client.query("UPDATE accounts SET history_id=$2,last_synced_at=now() WHERE id=$1", [
         job.account_id,
         baseline,
       ]);
@@ -282,7 +283,7 @@ export class Pipeline {
         [job.account_id],
       )
     ).rows[0];
-    const extraction = await this.extract({
+    const rawExtraction = await this.extract({
       preferences: preferencesSchema.parse(account.preferences),
       email: {
         subject: email.subject,
@@ -291,14 +292,7 @@ export class Pipeline {
         userTimezone: account.timezone,
       },
     });
-    if (extraction.action && email.bodyText.length > 12000)
-      extraction.ambiguity_reason =
-        "Long email was truncated. Verify the original.";
-    if (
-      extraction.source_quote &&
-      !email.bodyText.includes(extraction.source_quote)
-    )
-      extraction.ambiguity_reason = "Evidence quote could not be verified.";
+    const extraction = verifyExtractionEvidence(rawExtraction, email.bodyText);
     let decision = safeDecision(extraction);
     if (decision === "AUTO_ADD") {
       const duplicate = await this.pool.query(
@@ -309,8 +303,11 @@ export class Pipeline {
     }
     await finish(this.pool, job, async (client) => {
       await client.query(
-        "UPDATE messages SET extraction=$2,status=$3,error_code=NULL,error_stage=NULL WHERE id=$1",
-        [message.id, extraction, decision === "REJECT" ? "REJECTED" : "REVIEW"],
+        "UPDATE messages SET extraction=$2,status=$3,decision_reason=$4,error_code=NULL,error_stage=NULL WHERE id=$1",
+        [message.id, extraction, decision === "REJECT" ? "REJECTED" : "REVIEW",
+          decision === "NEEDS_REVIEW" && safeDecision(extraction) === "AUTO_ADD"
+            ? "A deadline with this title and due time already exists. Check for a repeated announcement."
+            : decisionExplanation(extraction)],
       );
       if (decision === "AUTO_ADD")
         await prepareNew(client, message, extraction);
@@ -421,6 +418,9 @@ export class Pipeline {
       choice: "approve" | "reject" | "retry";
       due?: string;
       targetId?: string;
+      title?: string;
+      timezone?: string;
+      targetVersion?: number;
     },
   ) {
     await transaction(this.pool, async (client) => {
@@ -483,10 +483,13 @@ export class Pipeline {
             accountId,
           ])
         ).rows[0];
+        if (input.timezone) new Intl.DateTimeFormat("en", { timeZone: input.timezone });
+        const cancellation = message.extraction?.action === "cancellation";
         const extraction = deadlineExtractionSchema.parse({
           ...message.extraction,
-          due_datetime: input.due || message.extraction?.due_datetime,
-          timezone: input.due ? account.timezone : message.extraction?.timezone,
+          title: input.title ?? message.extraction?.title,
+          due_datetime: cancellation ? null : input.due || message.extraction?.due_datetime,
+          timezone: cancellation ? null : input.timezone || message.extraction?.timezone || account.timezone,
         });
         if (!extraction.action) throw new Error("No actionable deadline");
         if (
@@ -509,6 +512,8 @@ export class Pipeline {
             )
           ).rows[0];
           if (!target) throw new Error("Choose an active deadline");
+          if (input.targetVersion === undefined || input.targetVersion !== target.version)
+            throw new Error("Target changed; refresh before confirming");
           const pending = await client.query(
             "SELECT 1 FROM jobs WHERE deadline_id=$1 AND status IN ('QUEUED','RUNNING')",
             [target.id],
@@ -528,7 +533,7 @@ export class Pipeline {
           ]);
         }
       }
-      await audit(client, accountId, messageId, `review:${input.choice}`);
+      await audit(client, accountId, messageId, `review:${input.choice}${input.title || input.due || input.timezone ? ":edited" : ""}`);
     });
   }
 }

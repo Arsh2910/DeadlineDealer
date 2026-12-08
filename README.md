@@ -4,6 +4,16 @@ AI-assisted Gmail deadline extraction with PostgreSQL, a durable job queue and G
 
 For a guided explanation, open [project-guide.html](project-guide.html) in a browser. It works offline and includes the architecture, database map, interactive failure simulation, source-reading route and a complexity review.
 
+## Review, evaluation and credential-free demo
+
+Run `npm run demo` and open http://127.0.0.1:3002 to explore synthetic review, recovery and history states without Google, PostgreSQL or a model. This preview has no mutation endpoints.
+
+The main dashboard now shows source evidence, decision explanations, editable titles/due times/timezones, suggested extension/cancellation targets, local dates, queue attempts/retry times, last successful sync and worker heartbeat status. Suggestions never automatically select a target. Changes require its current revision. JSON clients must send `targetId` and `targetVersion` for extensions/cancellations; `/api/messages/:id/suggestions` returns account-scoped candidate IDs and revisions. The server-rendered form carries the revision in its `targetChoice` value.
+
+`npm run eval` validates the evaluation harness against reference outputs. `npm run eval:live` measures the configured provider against synthetic emails and writes `reports/extraction-live.json`. Reference replay is not model accuracy. The evaluation covers 15 cases and reports false additions, missed relevant deadlines, wrong dates and invalid outputs.
+
+See [the demo and verification guide](docs/DEMO-AND-VERIFICATION.md) for architecture, reading order, measured checks, Windows port overrides and a live Gmail/Calendar test checklist. Apply new migrations before starting an existing installation.
+
 ## Stack and tradeoffs
 
 - Node 24, TypeScript, Express 5, Zod.

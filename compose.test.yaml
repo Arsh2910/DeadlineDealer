@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: deadline_test
       POSTGRES_DB: deadline_dealer_test
     ports:
-      - "127.0.0.1:55433:5432"
+      - "127.0.0.1:${TEST_DB_PORT:-55433}:5432"
     tmpfs:
       - /var/lib/postgresql
     healthcheck:

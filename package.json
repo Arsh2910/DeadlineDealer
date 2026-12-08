@@ -17,7 +17,10 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:integration": "vitest run --config vitest.integration.config.ts",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "demo": "tsx src/demo.ts",
+    "eval": "tsx src/evaluate-extraction.ts",
+    "eval:live": "tsx src/evaluate-extraction.ts --live"
   },
   "keywords": [],
   "author": "",

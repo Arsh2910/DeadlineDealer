@@ -1,46 +1,68 @@
 import { escapeHtml as h } from "../local/dashboard.js";
-type ViewMessage = {
-  id: string;
-  gmail_id: string;
-  subject: string;
-  status: string;
-  error_code: string | null;
-  error_stage: string | null;
-  extraction:
-    | import("../extraction/deadline-extraction.schema.js").DeadlineExtraction
-    | null;
+import type { DeadlineExtraction } from "../extraction/deadline-extraction.schema.js";
+import { suggestTargets } from "./matching.js";
+import { decisionExplanation, recoveryHint } from "./review-model.js";
+
+export type ViewMessage = {
+  id: string; gmail_id: string; subject: string; status: string; error_code: string | null; error_stage: string | null;
+  extraction: DeadlineExtraction | null; thread_id?: string | null; decision_reason?: string | null;
+  job_status?: string | null; attempts?: number | null; run_at?: Date | null;
 };
-type ViewDeadline = { id: string; title: string; due_at: Date; status: string };
-export function view(
-  messages: ViewMessage[],
-  deadlines: ViewDeadline[],
-  csrf: string,
-  connected: boolean,
-  enabled: boolean,
-  settings: { timezone: string; preferences: unknown },
-) {
+export type ViewDeadline = { id: string; title: string; due_at: Date; status: string; version?: number; thread_id?: string | null };
+export type ViewHealth = { recentWorkers: number; lastSyncedAt: Date | null; nextSyncAt?: Date | null; ingestError?: string | null; queued: number; running: number; dead: number };
+type Options = { health?: ViewHealth; readOnly?: boolean; filter?: string; query?: string; notice?: string; now?: number };
+const labels: Record<string, string> = { PENDING: "Processing", READY: "Calendar queued", REVIEW: "Needs review", REJECTED: "Rejected", SYNCED: "Added to Calendar", APPLIED: "Change applied", FAILED: "Needs attention", SKIPPED: "Skipped" };
+export function view(messages: ViewMessage[], deadlines: ViewDeadline[], csrf: string, connected: boolean, enabled: boolean,
+  settings: { timezone: string; preferences: unknown }, options: Options = {}) {
+  const now = options.now ?? Date.now();
+  const timezone = settings.timezone;
+  const date = (value: Date | string | null | undefined) => value ? new Date(value).toLocaleString("en-IN", { timeZone: timezone, dateStyle: "medium", timeStyle: "short" }) : "Not yet";
   const token = `<input type="hidden" name="csrf" value="${h(csrf)}">`;
-  const targets = deadlines
-    .filter((d) => d.status === "ACTIVE")
-    .map(
-      (d) =>
-        `<option value="${h(d.id)}">${h(d.title)} · ${h(d.due_at.toISOString())}</option>`,
-    )
-    .join("");
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DeadlineDealer</title><style>
-  body{font:16px/1.5 system-ui;background:#f5f7f9;color:#1d2939;margin:0}main{max-width:950px;margin:auto;padding:24px}article{background:white;border:1px solid #ccd5df;padding:20px;margin:16px 0;border-radius:6px}h3{margin-top:0}button,input,select{font:inherit;padding:10px}button{cursor:pointer;margin:6px 6px 6px 0}input,select{box-sizing:border-box;width:100%;margin:8px 0}blockquote{margin:12px 0;border-left:3px solid #5680a4;padding-left:12px}a{color:#125a93}small{color:#526171}details{margin-top:24px}:focus-visible{outline:3px solid #b66a00}p{overflow-wrap:anywhere}@media(max-width:550px){main{padding:12px}article{padding:14px}}
-  </style></head><body><main><h1>DeadlineDealer</h1><p>${connected ? "Google connected" : "Google disconnected"} · ${enabled ? "Background processing enabled" : "Processing disabled in configuration"}</p>
-  <form method="post" action="/api/sync">${token}<button>Sync inbox</button></form><a href="/">Refresh</a> · <a href="/auth/google">Reconnect Google</a>
-  <h2>Deadlines (${deadlines.length})</h2>${deadlines.map((d) => `<article><h3>${h(d.title)}</h3><p>${h(d.due_at.toISOString())} · ${h(d.status)}</p></article>`).join("") || "<p>No deadlines yet.</p>"}
-  <h2>Messages and review (latest ${messages.length})</h2>${
-    messages
-      .map(
-        (
-          m,
-        ) => `<article><h3>${h(m.extraction?.title || m.subject || "Awaiting email fetch")}</h3><p>${h(m.status)} · ${h(m.extraction?.action || "Unclassified")}</p><p>${h(m.extraction?.due_datetime || "No resolved deadline")}</p>${m.extraction?.source_quote ? `<blockquote>${h(m.extraction.source_quote)}</blockquote>` : ""}${m.extraction?.ambiguity_reason ? `<p>${h(m.extraction.ambiguity_reason)}</p>` : ""}${m.error_code ? `<p role="alert">${h(m.error_stage)}: ${h(m.error_code)}</p>` : ""}<a href="https://mail.google.com/mail/u/0/#all/${encodeURIComponent(m.gmail_id)}" rel="noreferrer" target="_blank">Open email</a>
-  ${["REVIEW", "REJECTED", "FAILED"].includes(m.status) ? `<form method="post" action="/api/messages/${h(m.id)}/review">${token}${m.extraction?.action && m.extraction.action !== "cancellation" ? `<label>Due time with timezone offset<input name="due" value="${h(m.extraction.due_datetime)}" placeholder="2026-12-10T17:00:00+05:30"></label>` : ""}${m.extraction?.action && m.extraction.action !== "new" ? `<label>Existing deadline<select name="targetId"><option value="">Choose a deadline</option>${targets}</select></label>` : ""}${m.extraction?.action ? '<button name="choice" value="approve">Approve</button>' : ""}<button name="choice" value="reject">Reject</button><button name="choice" value="retry">Retry</button></form>` : ""}</article>`,
-      )
-      .join("") || "<p>No messages discovered yet.</p>"
-  }
-  <details><summary>Settings and connection</summary><form method="post" action="/api/preferences">${token}<label>Timezone<input name="timezone" value="${h(settings.timezone)}" required></label><label>Interests and blocked categories (JSON)<textarea name="preferences" rows="7" style="box-sizing:border-box;width:100%">${h(JSON.stringify(settings.preferences, null, 2))}</textarea></label><button>Save preferences</button></form><p>Disconnect revokes access and removes encrypted credentials while preserving history. Account deletion removes all database records; optionally delete the dedicated Calendar first.</p><form method="post" action="/api/logout">${token}<button>Sign out of this browser</button></form><form method="post" action="/api/disconnect">${token}<button>Disconnect Google</button></form><form method="post" action="/api/delete-account">${token}<label><input style="width:auto" type="checkbox" name="removeCalendar" value="true"> Delete dedicated Google Calendar too</label><button>Delete my account and stored data</button></form></details></main></body></html>`;
+  const health = options.health;
+  const active = deadlines.filter(d => d.status === "ACTIVE");
+  const upcoming = active.filter(d => new Date(d.due_at).getTime() > now).sort((a,b) => +new Date(a.due_at) - +new Date(b.due_at));
+  const filter = options.filter ?? "review";
+  const query = (options.query ?? "").toLowerCase();
+  const visible = messages.filter(m => (!query || `${m.subject} ${m.extraction?.title ?? ""}`.toLowerCase().includes(query)) &&
+    (filter === "all" || (filter === "review" ? m.status === "REVIEW" : filter === "attention" ? Boolean(m.error_code) || m.status === "FAILED" : filter === "processing" ? ["PENDING", "READY"].includes(m.status) : true)));
+  const nav = [["review", "Review"], ["attention", "Needs attention"], ["processing", "Processing"], ["all", "History"]].map(([key, label]) =>
+    `<a ${filter === key ? 'aria-current="page"' : ""} href="/?filter=${key}${query ? `&amp;q=${encodeURIComponent(query)}` : ""}">${label}</a>`).join("");
+  const messageCards = visible.map(m => {
+    const e = m.extraction;
+    const busy = ["QUEUED", "RUNNING"].includes(m.job_status ?? "");
+    const suggestions = e?.action && e.action !== "new" ? suggestTargets(e.title ?? m.subject, m.thread_id ?? null, active.map(d => ({ ...d, version: d.version ?? 1 }))) : [];
+    const choices = [...suggestions, ...active.filter(d => !suggestions.some(s => s.id === d.id))];
+    const actionable = e?.action;
+    const form = !options.readOnly && ["REVIEW", "REJECTED", "FAILED"].includes(m.status) && !busy ?
+      `<details ${m.status === "REVIEW" ? "open" : ""}><summary>Review or correct this result</summary><form method="post" action="/api/messages/${h(m.id)}/review">${token}
+      ${actionable ? `<label>Title<input name="title" value="${h(e.title)}" maxlength="160" required></label>${e.action !== "cancellation" ? `<div class="fields"><label>Due time, including UTC offset<input name="due" value="${h(e.due_datetime ?? "")}" placeholder="2026-12-19T17:00:00+05:30" required></label><label>Timezone<input name="timezone" value="${h(e.timezone ?? timezone)}" required></label></div><p class="muted">Confirm the instant against the email. All displayed dates use ${h(timezone)}.</p>` : ""}
+      ${e.action !== "new" ? `<label>Deadline to change<select name="targetChoice" required><option value="">Choose and confirm a deadline</option>${choices.map(d => `<option value="${h(d.id)}:${d.version ?? 1}">${h(d.title)} · ${h(date(active.find(a => a.id === d.id)?.due_at))}${suggestions.some(s => s.id === d.id) ? " · suggested" : ""}</option>`).join("")}</select></label>` : ""}
+      <button name="choice" value="approve">${e.action === "cancellation" ? "Confirm cancellation" : e.action === "extension" ? "Confirm deadline update" : "Approve and add"}</button>` : ""}
+      <button class="secondary" name="choice" value="reject" formnovalidate>Reject</button><button class="secondary" name="choice" value="retry" formnovalidate>Retry processing</button></form></details>` : "";
+    return `<article><div class="row"><h3>${h(e?.title || m.subject || "Awaiting email fetch")}</h3><span class="status ${m.error_code ? "attention" : m.status.toLowerCase()}">${h(labels[m.status] ?? m.status)}</span></div>
+      <p>${h(e?.due_datetime ? date(e.due_datetime) : e?.action === "cancellation" ? "Cancellation · no due time" : e ? "Due time needs review" : "Awaiting extraction")}${e?.action ? ` · ${h(e.action)} · ${h(e.type)}` : ""}</p>
+      <p>${h(m.decision_reason || decisionExplanation(e, now))}</p>
+      ${e?.source_quote ? `<blockquote><span class="eyebrow">Evidence from email</span><br>${h(e.source_quote)}</blockquote>` : ""}
+      ${e ? `<p class="muted">Model signals: deadline ${Math.round(e.deadline_confidence * 100)}% · relevance ${Math.round(e.relevance_confidence * 100)}%. These are model estimates, not measured accuracy.</p>` : ""}
+      ${suggestions.length ? `<aside><strong>Possible existing deadlines</strong><ul>${suggestions.map(s => `<li>${h(s.title)} — ${h(s.reasons.join("; "))}</li>`).join("")}</ul><p>No target is selected automatically. Confirm the correct item below.</p></aside>` : ""}
+      ${m.error_code ? `<div role="alert" class="error"><strong>${h(m.error_stage ?? "Processing")}: ${h(m.error_code)}</strong><p>${h(recoveryHint(m.error_code))}</p></div>` : ""}
+      ${m.job_status ? `<p class="muted">${h(m.job_status === "RUNNING" ? "Working now" : m.job_status === "QUEUED" ? `Queued${m.error_code ? " for retry" : ""}` : m.job_status === "DEAD" ? "Automatic attempts stopped" : "Processing complete")} · attempt ${m.attempts ?? 0}/5${m.job_status === "QUEUED" ? ` · eligible ${h(date(m.run_at))}` : ""}</p>` : ""}
+      <a href="https://mail.google.com/mail/u/0/#all/${encodeURIComponent(m.gmail_id)}" rel="noreferrer" target="_blank">Open source email ↗</a>${form}</article>`;
+  }).join("");
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Review inbox · DeadlineDealer</title><style>
+    :root{font:16px/1.55 system-ui;color:#1d2939;background:#f5f7f9}*{box-sizing:border-box}body{margin:0}main{max-width:1060px;margin:auto;padding:32px 24px}h1{font-size:30px;letter-spacing:-1px;margin:0}h2{font-size:21px;margin:32px 0 12px}h3{font-size:18px;margin:0}.muted,small{color:#526171;font-size:14px}.eyebrow{font-size:12px;text-transform:uppercase;letter-spacing:.09em;font-weight:650;color:#526171}.row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}article,.health{background:white;border:1px solid #ccd5df;border-radius:8px;padding:22px;margin:14px 0}p{margin:10px 0;overflow-wrap:anywhere}a{color:#125a93;text-underline-offset:3px}button,input,select,textarea{font:inherit;border-radius:4px}input,select,textarea{display:block;width:100%;padding:10px;border:1px solid #9aa9ba;margin:6px 0 14px;background:white;color:inherit}label{font-size:14px;font-weight:600}button{min-height:44px;padding:9px 16px;background:#185b85;color:white;border:1px solid #185b85;cursor:pointer;margin:6px 8px 0 0}.secondary{background:white;color:#185b85}.status{font-size:13px;font-weight:650;padding:4px 9px;background:#edf2f7;border-radius:4px}.review,.attention,.failed{background:#fff1d2;color:#754000}.synced,.applied{background:#e7f4ed;color:#1c6141}blockquote{margin:16px 0;border-left:3px solid #5680a4;padding:8px 16px;background:#f4f7fa}aside{border:1px solid #c7d7e5;padding:12px 16px;background:#f4f8fc;border-radius:4px}.error{border-left:3px solid #ab421e;background:#fff3ed;padding:10px 14px;margin:14px 0}.stats{display:flex;gap:28px;flex-wrap:wrap;margin-top:16px}.stats strong{font-size:24px;display:block;font-variant-numeric:tabular-nums}nav{display:flex;gap:6px;flex-wrap:wrap;border-bottom:1px solid #ccd5df;margin-top:28px}nav a{padding:12px 15px;text-decoration:none}nav a[aria-current]{border-bottom:3px solid #185b85;font-weight:700;background:#eaf0f5}details{margin-top:18px}summary{cursor:pointer;min-height:38px;font-weight:600}details form{margin-top:16px}.fields{display:grid;grid-template-columns:2fr 1fr;gap:16px}.search{display:flex;gap:10px;align-items:end;margin-top:16px}.search label{flex:1}.search input{margin-bottom:0}.search button{margin:0}.empty{padding:30px 0;color:#526171}.deadline{border-bottom:1px solid #d6dee6;padding:12px 0}.banner{background:#eaf0f5;border-left:3px solid #185b85;padding:12px 16px;margin:18px 0}:focus-visible{outline:3px solid #b66a00;outline-offset:3px}button:disabled{opacity:.55;cursor:wait}@media(max-width:600px){main{padding:22px 14px}article,.health{padding:16px}.fields{grid-template-columns:1fr;gap:0}.row{align-items:start}.stats{gap:18px}.search{align-items:stretch;flex-direction:column}h1{font-size:27px}}
+    </style></head><body><main><header class="row"><div><span class="eyebrow">DeadlineDealer</span><h1>Your deadlines, with context.</h1><p class="muted">Review uncertain emails. Keep confirmed deadlines in Calendar.</p></div><a href="/">Refresh status</a></header>
+    ${options.readOnly ? '<div class="banner"><strong>Demo · synthetic data</strong><p>No Gmail connection, model calls or Calendar changes. Review controls are disabled in this preview.</p></div>' : ""}
+    ${options.notice ? `<div class="banner" role="status">${h(options.notice)}</div>` : ""}
+    <section class="health" aria-label="Connection and processing"><div class="row"><strong>${connected ? "Google connected" : "Google disconnected"}</strong>${!options.readOnly ? '<a href="/auth/google">Reconnect Google</a>' : ""}</div>
+    <p class="muted">${enabled ? "Background processing enabled" : "Processing is paused in configuration"}${health ? ` · ${health.recentWorkers > 0 ? "Worker heartbeat received" : "No recent worker heartbeat"}` : ""}</p>
+    ${health ? `<p class="muted">Last successful inbox sync: ${h(date(health.lastSyncedAt))} · Next scheduled sync: ${h(date(health.nextSyncAt))}</p>${health.ingestError ? `<p role="alert">Inbox sync: ${h(health.ingestError)}. ${h(recoveryHint(health.ingestError))}</p>` : ""}` : ""}
+    <div class="stats"><div><strong>${upcoming.length}</strong>Upcoming deadlines</div><div><strong>${messages.filter(m => m.status === "REVIEW").length}</strong>Need review</div><div><strong>${health?.queued ?? 0}</strong>Queued jobs</div><div><strong>${health?.dead ?? 0}</strong>Stopped jobs</div></div>
+    ${!options.readOnly ? `<form method="post" action="/api/sync">${token}<button ${!connected || !enabled ? "disabled" : ""}>Check for new emails</button></form>` : ""}</section>
+    <h2>Upcoming deadlines</h2>${upcoming.slice(0, 8).map(d => `<div class="deadline row"><strong>${h(d.title)}</strong><span>${h(date(d.due_at))} · ${h(timezone)}</span></div>`).join("") || '<p class="empty">No upcoming deadlines. Confirmed future deadlines will appear here after Calendar sync.</p>'}
+    <nav aria-label="Message views">${nav}</nav><form class="search" method="get"><input type="hidden" name="filter" value="${h(filter)}"><label>Find an email or deadline<input name="q" maxlength="100" value="${h(options.query ?? "")}" placeholder="Search the latest 100 messages"></label><button class="secondary">Search</button></form>
+    <h2>${h(filter === "review" ? "Ready for your review" : filter === "attention" ? "Resolve processing problems" : filter === "processing" ? "Processing queue" : "Processing history")} <small>(${visible.length})</small></h2>${messageCards || '<p class="empty">Nothing in this view. Try History to see processed and rejected emails.</p>'}
+    <details><summary>All stored deadlines (${deadlines.length})</summary>${deadlines.map(d => `<p>${h(d.title)} · ${h(date(d.due_at))} · ${h(d.status)}</p>`).join("") || "<p>No stored deadlines yet.</p>"}</details>
+    ${!options.readOnly ? `<details><summary>Preferences and account</summary><form method="post" action="/api/preferences">${token}<label>Display timezone<input name="timezone" value="${h(timezone)}" required></label><label>Interests and blocked categories (JSON)<textarea name="preferences" rows="7">${h(JSON.stringify(settings.preferences, null, 2))}</textarea></label><button>Save preferences</button></form><p class="muted">Disconnect revokes access and removes credentials while preserving history. Deleting an account removes its stored records.</p><form method="post" action="/api/logout">${token}<button class="secondary">Sign out</button></form><form method="post" action="/api/disconnect">${token}<button class="secondary">Disconnect Google</button></form><details><summary>Delete account and stored data</summary><form method="post" action="/api/delete-account">${token}<label><input style="display:inline;width:auto" type="checkbox" name="removeCalendar" value="true"> Delete the dedicated Calendar too</label><button class="secondary">Delete my account and stored data</button></form></details></details>` : ""}
+    <footer><p class="muted">Dates displayed in ${h(timezone)} · Calendar delivers reminders once an event has synced. Local processing requires the app and model host to stay on.</p></footer></main></body></html>`;
 }
