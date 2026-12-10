@@ -35,22 +35,43 @@ async function main() {
         console.log(`DeadlineDealer: ${config.APP_ORIGIN}`),
       );
   let closing = false;
-  const shutdown = async () => {
+  const shutdown = async (signal: NodeJS.Signals) => {
     if (closing) return;
     closing = true;
-    const watchdog = setTimeout(() => process.exit(1), 150000);
+    console.log(JSON.stringify({ event: "shutdown_started", signal }));
+    const watchdog = setTimeout(() => {
+      console.error(JSON.stringify({ event: "shutdown_timed_out" }));
+      process.exit(1);
+    }, 150000);
     watchdog.unref();
-    if (server)
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    await stop();
-    await pool.end();
-    clearTimeout(watchdog);
+
+    const phases = [
+      ["worker", stop()],
+      ["http", server ? new Promise<void>((resolve, reject) => {
+        server.close((error) => error ? reject(error) : resolve());
+      }) : Promise.resolve()],
+    ] as const;
+    const results = await Promise.allSettled(phases.map(([, work]) => work));
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") {
+        console.error(JSON.stringify({ event: "shutdown_failed", phase: phases[index][0] }));
+        process.exitCode = 1;
+      }
+    }
+    try {
+      await pool.end();
+    } catch {
+      console.error(JSON.stringify({ event: "shutdown_failed", phase: "database" }));
+      process.exitCode = 1;
+    } finally {
+      clearTimeout(watchdog);
+    }
   };
-  process.once("SIGINT", () => {
-    void shutdown();
+  process.on("SIGINT", () => {
+    void shutdown("SIGINT");
   });
-  process.once("SIGTERM", () => {
-    void shutdown();
+  process.on("SIGTERM", () => {
+    void shutdown("SIGTERM");
   });
 }
 void main().catch((error: unknown) => {

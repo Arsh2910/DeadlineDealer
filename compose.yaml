@@ -30,6 +30,7 @@ services:
         condition: service_healthy
     command: ["node", "dist/production/main.js"]
     init: true
+    stop_grace_period: 160s
     restart: unless-stopped
   worker:
     extends: api

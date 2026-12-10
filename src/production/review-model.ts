@@ -15,6 +15,8 @@ export function recoveryHint(code: string | null): string {
   switch (code) {
     case "GOOGLE_RECONNECT_REQUIRED": return "Reconnect Google, then retry this item.";
     case "GOOGLE_PERMISSION_DENIED": return "Check Gmail and Calendar permissions when reconnecting Google.";
+    case "MODEL_ACCESS_DENIED": return "Check the model API key or Ollama proxy permissions, then retry this item.";
+    case "GOOGLE_TIMEOUT": return "Google did not respond in time. Processing will retry automatically while attempts remain.";
     case "PROVIDER_RATE_LIMIT": return "The provider is rate limiting requests. Wait for the next retry or switch provider in configuration.";
     case "MODEL_TIMEOUT": return "Check that your configured model is running. Processing will retry automatically while attempts remain.";
     case "STALE_TARGET": return "The target changed. Refresh and review the current deadline before approving again.";

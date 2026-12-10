@@ -7,6 +7,7 @@ import { enqueue, finish, type Job } from "./queue.js";
 import { hash } from "./crypto.js";
 import type { Config } from "./config.js";
 import type { GoogleFactory } from "./google.js";
+import { callProvider, ProviderError } from "./provider-error.js";
 import { extractDeadline } from "../extraction/extraction-service.js";
 import { normalizeGmailMessage } from "../gmail/normalize-message.js";
 import {
@@ -148,7 +149,15 @@ export class Pipeline {
         await this.classify(job, connection.gmail);
       else await this.deliver(job, connection.calendar);
     } finally {
-      await connection.flush();
+      try {
+        await connection.flush();
+      } catch {
+        console.error(JSON.stringify({
+          event: "google_token_persistence_failed",
+          jobId: job.id,
+          kind: job.kind,
+        }));
+      }
     }
   }
   private async ingest(job: Job, gmail: gmail_v1.Gmail) {
@@ -162,17 +171,21 @@ export class Pipeline {
     let baseline: string;
     const bootstrap = async () => {
       // Capture before scanning so messages arriving mid-scan appear in the next history pass.
-      baseline = (await gmail.users.getProfile({ userId: "me" })).data
-        .historyId!;
+      const profile = await callProvider("google", () =>
+        gmail.users.getProfile({ userId: "me" }),
+      );
+      baseline = profile.data.historyId!;
       if (!baseline) throw new Error("Missing Gmail history ID");
       do {
-        const response = await gmail.users.messages.list({
-          userId: "me",
-          labelIds: ["INBOX"],
-          q: `newer_than:${this.config.BOOTSTRAP_DAYS}d`,
-          maxResults: 100,
-          pageToken: cursor,
-        });
+        const response = await callProvider("google", () =>
+          gmail.users.messages.list({
+            userId: "me",
+            labelIds: ["INBOX"],
+            q: `newer_than:${this.config.BOOTSTRAP_DAYS}d`,
+            maxResults: 100,
+            pageToken: cursor,
+          }),
+        );
         for (const message of response.data.messages ?? [])
           if (message.id) ids.add(message.id);
         cursor = response.data.nextPageToken ?? undefined;
@@ -182,12 +195,14 @@ export class Pipeline {
       baseline = account.history_id;
       try {
         do {
-          const response = await gmail.users.history.list({
-            userId: "me",
-            startHistoryId: account.history_id,
-            pageToken: cursor,
-            maxResults: 100,
-          });
+          const response = await callProvider("google", () =>
+            gmail.users.history.list({
+              userId: "me",
+              startHistoryId: account.history_id,
+              pageToken: cursor,
+              maxResults: 100,
+            }),
+          );
           for (const history of response.data.history ?? []) {
             for (const change of history.messagesAdded ?? [])
               if (change.message?.id) ids.add(change.message.id);
@@ -203,10 +218,7 @@ export class Pipeline {
           cursor = response.data.nextPageToken ?? undefined;
         } while (cursor);
       } catch (error) {
-        if (
-          (error as { response?: { status?: number } })?.response?.status !==
-          404
-        )
+        if (!(error instanceof ProviderError) || error.status !== 404)
           throw error;
         ids.clear();
         cursor = undefined;
@@ -232,16 +244,12 @@ export class Pipeline {
     let raw;
     try {
       raw = (
-        await gmail.users.messages.get({
-          userId: "me",
-          id: message.gmail_id,
-          format: "full",
-        })
+        await callProvider("google", () =>
+          gmail.users.messages.get({ userId: "me", id: message.gmail_id, format: "full" }),
+        )
       ).data;
     } catch (error) {
-      if (
-        (error as { response?: { status?: number } })?.response?.status === 404
-      ) {
+      if (error instanceof ProviderError && error.status === 404) {
         await finish(this.pool, job, async (client) => {
           await client.query(
             "UPDATE messages SET status='SKIPPED',error_code='EMAIL_REMOVED' WHERE id=$1",
@@ -283,15 +291,18 @@ export class Pipeline {
         [job.account_id],
       )
     ).rows[0];
-    const rawExtraction = await this.extract({
-      preferences: preferencesSchema.parse(account.preferences),
-      email: {
-        subject: email.subject,
-        body: email.bodyText.slice(0, 12000),
-        receivedAt: email.receivedAt,
-        userTimezone: account.timezone,
-      },
-    });
+    const preferences = preferencesSchema.parse(account.preferences);
+    const rawExtraction = await callProvider("model", () =>
+      this.extract({
+        preferences,
+        email: {
+          subject: email.subject,
+          body: email.bodyText.slice(0, 12000),
+          receivedAt: email.receivedAt,
+          userTimezone: account.timezone,
+        },
+      }),
+    );
     const extraction = verifyExtractionEvidence(rawExtraction, email.bodyText);
     let decision = safeDecision(extraction);
     if (decision === "AUTO_ADD") {
@@ -346,9 +357,11 @@ export class Pipeline {
       ])
     ).rows[0].calendar_id as string | null;
     if (!calendarId) {
-      const response = await calendar.calendars.insert({
-        requestBody: { summary: "DeadlineDealer", timeZone: deadline.timezone },
-      });
+      const response = await callProvider("google", () =>
+        calendar.calendars.insert({
+          requestBody: { summary: "DeadlineDealer", timeZone: deadline.timezone },
+        }),
+      );
       calendarId = response.data.id ?? null;
       if (!calendarId) throw new Error("Calendar ID missing");
       await this.pool.query("UPDATE accounts SET calendar_id=$2 WHERE id=$1", [
@@ -356,16 +369,18 @@ export class Pipeline {
         calendarId,
       ]);
     }
+    const targetCalendarId = calendarId;
     if (job.operation === "cancellation") {
       try {
-        await calendar.events.delete({
-          calendarId,
-          eventId: deadline.event_id,
-        });
+        await callProvider("google", () =>
+          calendar.events.delete({
+            calendarId: targetCalendarId,
+            eventId: deadline.event_id,
+          }),
+        );
       } catch (error) {
-        const status = (error as { response?: { status?: number } })?.response
-          ?.status;
-        if (status !== 404 && status !== 410) throw error;
+        if (!(error instanceof ProviderError) || (error.status !== 404 && error.status !== 410))
+          throw error;
       }
     } else {
       const event = buildDeadlineEvent(message.gmail_id, {
@@ -380,7 +395,9 @@ export class Pipeline {
             Date.parse(extraction.due_datetime!) - Number(r.minutes) * 60000 >
             Date.now(),
         );
-      await upsertDeadlineEvent(calendar, calendarId, event);
+      await callProvider("google", () =>
+        upsertDeadlineEvent(calendar, targetCalendarId, event),
+      );
     }
     await finish(this.pool, job, async (client) => {
       if (job.operation === "cancellation")

@@ -194,10 +194,12 @@ async function extractWithOllama(
   });
 
   if (!response.ok) {
-    const details = (await response.text()).slice(0, 300);
-    throw Object.assign(new Error(
-      `Ollama request failed (${response.status}): ${details || response.statusText}`,
-    ), { status: response.status });
+    // The status and headers are sufficient for retry handling.
+    await response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error(`Ollama request failed (${response.status})`), {
+      status: response.status,
+      headers: response.headers,
+    });
   }
 
   const envelope = ollamaResponseSchema.parse(await response.json());

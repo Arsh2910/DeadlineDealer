@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { transaction } from "./db.js";
+import { ProviderError } from "./provider-error.js";
 
 export type Job = {
   id: string;
@@ -81,34 +82,14 @@ export async function finish(
   });
 }
 export function errorCode(error: unknown): string {
-  const providerError = (error as { response?: { data?: { error?: unknown } } })
-    ?.response?.data?.error;
-  if (providerError === "invalid_grant") return "GOOGLE_RECONNECT_REQUIRED";
-  if (error instanceof SyntaxError) return "INVALID_MODEL_JSON";
+  if (error instanceof ProviderError) return error.code;
   if (error instanceof Error && error.name === "GmailMessageNormalizationError")
     return "INVALID_EMAIL_FORMAT";
-  if (
-    error instanceof Error &&
-    ["AbortError", "TimeoutError"].includes(error.name)
-  )
-    return "MODEL_TIMEOUT";
-  if (error instanceof Error && error.name === "ZodError")
-    return "INVALID_MODEL_OUTPUT";
-  const status =
-    (error as { response?: { status?: number }; status?: number })?.response
-      ?.status ?? (error as { status?: number })?.status;
-  if (status === 401) return "GOOGLE_RECONNECT_REQUIRED";
-  if (status === 403) return "GOOGLE_PERMISSION_DENIED";
-  if (status === 429) return "PROVIDER_RATE_LIMIT";
-  if (status === 404) return "RESOURCE_NOT_FOUND";
   if (
     error instanceof Error &&
     ["STALE_TARGET", "DEADLINE_PASSED"].includes(error.message)
   )
     return error.message;
-  if (error instanceof Error && error.message.includes("invalid JSON"))
-    return "INVALID_MODEL_JSON";
-  if (error instanceof TypeError) return "NETWORK_ERROR";
   return "PROCESSING_ERROR";
 }
 export async function fail(pool: Pool, job: Job, error: unknown) {
@@ -120,18 +101,23 @@ export async function fail(pool: Pool, job: Job, error: unknown) {
       "DEADLINE_PASSED",
       "GOOGLE_RECONNECT_REQUIRED",
       "GOOGLE_PERMISSION_DENIED",
+      "MODEL_ACCESS_DENIED",
     ].includes(code);
+  const backoff = Math.min(3600, 30 * 2 ** (job.attempts - 1)) +
+    Math.floor(Math.random() * 10);
+  const providerDelay = error instanceof ProviderError && error.retryAt !== undefined
+    ? Math.min(86400, Math.ceil((error.retryAt - Date.now()) / 1000))
+    : 0;
   await transaction(pool, async (client) => {
     const result = await client.query(
       `UPDATE jobs SET status=$3,error_code=$4,run_at=now()+($5*interval '1 second'),lease_id=NULL,lease_until=NULL
-      WHERE id=$1 AND lease_id=$2 AND status='RUNNING' RETURNING id`,
+      WHERE id=$1 AND lease_id=$2 AND status='RUNNING' AND lease_until>now() RETURNING id`,
       [
         job.id,
         job.lease_id,
         dead ? "DEAD" : "QUEUED",
         code,
-        Math.min(3600, 30 * 2 ** (job.attempts - 1)) +
-          Math.floor(Math.random() * 10),
+        Math.max(backoff, providerDelay),
       ],
     );
     if (result.rowCount && job.message_id)

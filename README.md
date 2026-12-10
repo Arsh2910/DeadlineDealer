@@ -4,6 +4,8 @@ AI-assisted Gmail deadline extraction with PostgreSQL, a durable job queue and G
 
 For a guided explanation, open [project-guide.html](project-guide.html) in a browser. It works offline and includes the architecture, database map, interactive failure simulation, source-reading route and a complexity review.
 
+See the [repository flow diagram and reliability guide](docs/ARCHITECTURE-AND-RELIABILITY.md) for the production, demo, and verification paths.
+
 ## Review, evaluation and credential-free demo
 
 Run `npm run demo` and open http://127.0.0.1:3002 to explore synthetic review, recovery and history states without Google, PostgreSQL or a model. This preview has no mutation endpoints.

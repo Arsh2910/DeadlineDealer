@@ -34,13 +34,26 @@ export async function runOne(pool: Pool, pipeline: Pipeline): Promise<boolean> {
       );
       return true;
     }
+    let renewal: Promise<void> | undefined;
     const heartbeat = setInterval(() => {
-      void pool
+      if (renewal) return;
+      renewal = pool
         .query(
-          "UPDATE jobs SET lease_until=now()+interval '5 minutes' WHERE id=$1 AND lease_id=$2 AND status='RUNNING'",
+          "UPDATE jobs SET lease_until=now()+interval '5 minutes' WHERE id=$1 AND lease_id=$2 AND status='RUNNING' AND lease_until>now()",
           [job.id, job.lease_id],
         )
-        .catch(() => {});
+        .then(({ rowCount }) => {
+          if (rowCount === 0) {
+            clearInterval(heartbeat);
+            console.warn(JSON.stringify({ event: "job_lease_not_renewed", jobId: job.id }));
+          }
+        })
+        .catch(() => {
+          console.error(JSON.stringify({ event: "job_lease_renewal_failed", jobId: job.id }));
+        })
+        .finally(() => {
+          renewal = undefined;
+        });
     }, 30000);
     heartbeat.unref();
     try {
@@ -56,6 +69,7 @@ export async function runOne(pool: Pool, pipeline: Pipeline): Promise<boolean> {
       await fail(pool, job, error);
     } finally {
       clearInterval(heartbeat);
+      await renewal;
     }
   } finally {
     try {
@@ -63,9 +77,12 @@ export async function runOne(pool: Pool, pipeline: Pipeline): Promise<boolean> {
         await lock.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [
           job.account_id,
         ]);
-    } finally {
-      lock.release();
+    } catch (error) {
+      // A session whose unlock failed must never return to the pool with the lock.
+      lock.release(true);
+      throw error;
     }
+    lock.release();
   }
   return true;
 }
@@ -74,20 +91,36 @@ export function startWorker(pool: Pool, pipeline: Pipeline, enabled: boolean) {
   const workerId = randomUUID();
   let stopping = false;
   let timer: NodeJS.Timeout | undefined;
-  let active: Promise<void> = Promise.resolve();
+  let active: Promise<void>;
+  let heartbeatWork: Promise<void> | undefined;
+  const updateHeartbeat = () => {
+    if (heartbeatWork) return;
+    heartbeatWork = (async () => {
+      try {
+        await pool.query(
+          "INSERT INTO worker_heartbeats(id) VALUES($1) ON CONFLICT(id) DO UPDATE SET seen_at=now()",
+          [workerId],
+        );
+        await pool.query(
+          "DELETE FROM worker_heartbeats WHERE seen_at<now()-interval '1 day'",
+        );
+      } catch {
+        console.error(JSON.stringify({ event: "worker_heartbeat_failed", workerId }));
+      } finally {
+        heartbeatWork = undefined;
+      }
+    })();
+  };
+  updateHeartbeat();
+  const heartbeatTimer = setInterval(updateHeartbeat, 30000);
+  heartbeatTimer.unref();
+
   const tick = async () => {
     if (stopping) return;
     try {
-      await pool.query(
-        "INSERT INTO worker_heartbeats(id) VALUES($1) ON CONFLICT(id) DO UPDATE SET seen_at=now()",
-        [workerId],
-      );
-      await pool.query(
-        "DELETE FROM worker_heartbeats WHERE seen_at<now()-interval '1 day'",
-      );
       if (enabled) {
         await pipeline.schedule();
-        await runOne(pool, pipeline);
+        if (!stopping) await runOne(pool, pipeline);
       }
     } catch {
       console.error(
@@ -107,7 +140,8 @@ export function startWorker(pool: Pool, pipeline: Pipeline, enabled: boolean) {
   return async () => {
     stopping = true;
     if (timer) clearTimeout(timer);
-    await active;
+    clearInterval(heartbeatTimer);
+    await Promise.all([active, heartbeatWork]);
     await pool.query("DELETE FROM worker_heartbeats WHERE id=$1", [workerId]);
   };
 }

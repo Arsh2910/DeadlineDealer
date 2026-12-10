@@ -16,6 +16,7 @@ import { hash, encryptToken, decryptToken } from "./crypto.js";
 import { enqueue, claim, finish, fail } from "./queue.js";
 import { Pipeline } from "./service.js";
 import { runOne } from "./runner.js";
+import { ProviderError } from "./provider-error.js";
 import { createApp } from "./app.js";
 import { extractionFixtures } from "../extraction/fixtures.js";
 
@@ -101,13 +102,13 @@ function setup() {
     events: { insert, update, delete: remove },
     calendars: { insert: createCalendar },
   } as unknown as calendar_v3.Calendar;
-  const factory = vi
-    .fn()
-    .mockResolvedValue({ gmail, calendar, flush: async () => {} });
+  const flush = vi.fn().mockResolvedValue(undefined);
+  const factory = vi.fn().mockResolvedValue({ gmail, calendar, flush });
   const pipeline = new Pipeline(pool, config, factory, extract);
   return {
     pipeline,
     factory,
+    flush,
     profile,
     list,
     history,
@@ -135,10 +136,11 @@ describe("PostgreSQL transaction and lease safety", () => {
       await enqueue(tx, { accountId: account, kind: "INGEST", key: "revoked" });
       await enqueue(tx, { accountId: account, kind: "INGEST", key: "waiting" });
     });
-    const job = (await claim(pool))!;
-    await fail(pool, job, {
+    const { pipeline, profile } = setup();
+    profile.mockRejectedValueOnce({
       response: { status: 400, data: { error: "invalid_grant" } },
     });
+    await runOne(pool, pipeline);
     const record = (
       await pool.query(
         "SELECT connected,credentials FROM accounts WHERE id=$1",
@@ -249,7 +251,7 @@ describe("PostgreSQL transaction and lease safety", () => {
     );
     for (let i = 0; i < 5; i++) {
       const job = (await claim(pool))!;
-      await fail(pool, job, new TypeError("fetch failed"));
+      await fail(pool, job, new ProviderError("google", undefined, "NETWORK_ERROR"));
       const state = (
         await pool.query("SELECT * FROM jobs WHERE id=$1", [job.id])
       ).rows[0];
@@ -392,6 +394,38 @@ describe("Gmail ingestion and extraction", () => {
     expect(item.error_code).toBe("INVALID_MODEL_OUTPUT");
     expect(item.extraction).toBeNull();
   });
+  it("preserves Google credentials and the model error when a token flush also fails", async () => {
+    const { pipeline, extract, flush } = setup();
+    await ingest(pipeline);
+    extract.mockRejectedValueOnce({ status: 401 });
+    flush.mockRejectedValueOnce(new Error("Token write failed"));
+    await runOne(pool, pipeline);
+
+    expect((await message()).error_code).toBe("MODEL_ACCESS_DENIED");
+    const record = (
+      await pool.query("SELECT connected,credentials FROM accounts WHERE id=$1", [account])
+    ).rows[0];
+    expect(record.connected).toBe(true);
+    expect(record.credentials).not.toBeNull();
+  });
+
+  it("schedules a rate-limited job after the provider retry hint", async () => {
+    const { pipeline, extract } = setup();
+    await ingest(pipeline);
+    extract.mockRejectedValueOnce({
+      status: 429,
+      headers: new Headers({ "Retry-After": "120" }),
+    });
+    await runOne(pool, pipeline);
+
+    const { rows: [job] } = await pool.query(
+      "SELECT status,error_code,EXTRACT(EPOCH FROM (run_at-now()))::float8 AS delay FROM jobs WHERE kind='EXTRACT'",
+    );
+    expect(job.status).toBe("QUEUED");
+    expect(job.error_code).toBe("PROVIDER_RATE_LIMIT");
+    expect(job.delay).toBeGreaterThan(115);
+  });
+
   it("stores extraction before Calendar and never calls the model for delivery retries", async () => {
     const { pipeline, extract, insert } = setup();
     await ingest(pipeline);
