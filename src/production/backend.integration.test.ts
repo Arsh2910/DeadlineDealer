@@ -243,6 +243,34 @@ describe("PostgreSQL transaction and lease safety", () => {
     );
     await finish(pool, replacement, async () => {});
   });
+  it("ignores failure reports from an expired lease before another worker reclaims it", async () => {
+    await transaction(pool, (tx) =>
+      enqueue(tx, { accountId: account, kind: "INGEST", key: "expired-failure" }),
+    );
+    const original = (await claim(pool))!;
+    await pool.query(
+      "UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1",
+      [original.id],
+    );
+
+    // The old worker still knows its lease_id, but no longer owns a valid lease.
+    await fail(pool, original, new TypeError("late network failure"));
+
+    const state = (
+      await pool.query("SELECT status,lease_id,error_code FROM jobs WHERE id=$1", [
+        original.id,
+      ])
+    ).rows[0];
+    expect(state.status).toBe("RUNNING");
+    expect(state.lease_id).toBe(original.lease_id);
+    expect(state.error_code).toBeNull();
+
+    // A new worker can now reclaim the expired job and complete it.
+    const replacement = (await claim(pool))!;
+    expect(replacement.id).toBe(original.id);
+    expect(replacement.lease_id).not.toBe(original.lease_id);
+    await finish(pool, replacement, async () => {});
+  });
   it("reschedules transient failure with backoff and dead-letters the fifth attempt", async () => {
     await transaction(pool, (tx) =>
       enqueue(tx, { accountId: account, kind: "INGEST", key: "retry" }),
