@@ -6,7 +6,7 @@ const MINUTE_MS = 60_000;
 function getExplicitOffsetMinutes(datetime: string): number | null {
   if (datetime.endsWith("Z")) return 0;
 
-  const match = datetime.match(/([+-])(\\d{2}):(\\d{2})$/);
+  const match = datetime.match(/([+-])(\d{2}):(\d{2})$/);
   if (!match) return null;
 
   const sign = match[1] === "+" ? 1 : -1;
