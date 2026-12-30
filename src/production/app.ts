@@ -11,7 +11,7 @@ import type { Config } from "./config.js";
 import { encryptToken, hash, secret } from "./crypto.js";
 import { googleTokenSchema } from "../auth/google-token.schema.js";
 import { transaction } from "./db.js";
-import { preferencesSchema, type Pipeline } from "./service.js";
+import { preferencesSchema, ReviewConflictError, type Pipeline } from "./service.js";
 import { view } from "./view.js";
 import { loadMessages, loadDeadlines, loadHealth } from "./dashboard-data.js";
 import { suggestTargets } from "./matching.js";
@@ -346,7 +346,7 @@ export function createApp(pool: Pool, config: Config, pipeline: Pipeline) {
       );
       respond(req, res);
     } catch (error) {
-      if (error instanceof z.ZodError) throw error;
+      if (!(error instanceof ReviewConflictError)) throw error;
       if (req.is("application/x-www-form-urlencoded")) { res.redirect("/?notice=conflict"); return; }
       res.status(409).json({
         error: "REVIEW_CONFLICT",
