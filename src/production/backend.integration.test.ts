@@ -14,7 +14,7 @@ import { createPool, migrate, transaction } from "./db.js";
 import { configuration } from "./config.js";
 import { hash, encryptToken, decryptToken } from "./crypto.js";
 import { enqueue, claim, finish, fail } from "./queue.js";
-import { Pipeline } from "./service.js";
+import { Pipeline, ReviewConflictError } from "./service.js";
 import { runOne } from "./runner.js";
 import { createApp } from "./app.js";
 import { extractionFixtures } from "../extraction/fixtures.js";
@@ -241,6 +241,34 @@ describe("PostgreSQL transaction and lease safety", () => {
     await expect(finish(pool, original, async () => {})).rejects.toThrow(
       "LEASE_LOST",
     );
+    await finish(pool, replacement, async () => {});
+  });
+  it("ignores failure reports from an expired lease before another worker reclaims it", async () => {
+    await transaction(pool, (tx) =>
+      enqueue(tx, { accountId: account, kind: "INGEST", key: "expired-failure" }),
+    );
+    const original = (await claim(pool))!;
+    await pool.query(
+      "UPDATE jobs SET lease_until=now()-interval '1 second' WHERE id=$1",
+      [original.id],
+    );
+
+    // The old worker still knows its lease_id, but no longer owns a valid lease.
+    await fail(pool, original, new TypeError("late network failure"));
+
+    const state = (
+      await pool.query("SELECT status,lease_id,error_code FROM jobs WHERE id=$1", [
+        original.id,
+      ])
+    ).rows[0];
+    expect(state.status).toBe("RUNNING");
+    expect(state.lease_id).toBe(original.lease_id);
+    expect(state.error_code).toBeNull();
+
+    // A new worker can now reclaim the expired job and complete it.
+    const replacement = (await claim(pool))!;
+    expect(replacement.id).toBe(original.id);
+    expect(replacement.lease_id).not.toBe(original.lease_id);
     await finish(pool, replacement, async () => {});
   });
   it("reschedules transient failure with backoff and dead-letters the fifth attempt", async () => {
@@ -794,4 +822,47 @@ describe("review assistance and operational status", () => {
       expect((await pool.query("SELECT extraction FROM messages WHERE id=$1", [id])).rows[0].extraction.title).toBe("Reviewed DBMS title");
     } finally { await new Promise<void>(resolve => server.close(() => resolve())); }
   });
+  it("returns 409 for review conflicts and 500 for unexpected review failures", async () => {
+    const { pipeline } = setup();
+    vi.spyOn(pipeline, "review")
+      .mockRejectedValueOnce(new ReviewConflictError("Target changed"))
+      .mockRejectedValueOnce(new Error("database connection lost"));
+
+    const token = "review-error-session";
+    await pool.query(
+      "INSERT INTO sessions VALUES($1,$2,'review-error-csrf',now()+interval '1 day')",
+      [hash(token), account],
+    );
+    const httpConfig = { ...config };
+    const server = createApp(pool, httpConfig, pipeline).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    httpConfig.APP_ORIGIN = base;
+    const headers = {
+      cookie: `dd_session=${token}`,
+      origin: base,
+      "x-csrf-token": "review-error-csrf",
+      "content-type": "application/json",
+    };
+    try {
+      const conflict = await fetch(`${base}/api/messages/${randomUUID()}/review`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ choice: "reject" }),
+      });
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({ error: "REVIEW_CONFLICT" });
+
+      const failure = await fetch(`${base}/api/messages/${randomUUID()}/review`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ choice: "reject" }),
+      });
+      expect(failure.status).toBe(500);
+      expect(await failure.json()).toMatchObject({ error: "INTERNAL_ERROR" });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
 });

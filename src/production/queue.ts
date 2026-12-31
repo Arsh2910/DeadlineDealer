@@ -124,7 +124,7 @@ export async function fail(pool: Pool, job: Job, error: unknown) {
   await transaction(pool, async (client) => {
     const result = await client.query(
       `UPDATE jobs SET status=$3,error_code=$4,run_at=now()+($5*interval '1 second'),lease_id=NULL,lease_until=NULL
-      WHERE id=$1 AND lease_id=$2 AND status='RUNNING' RETURNING id`,
+      WHERE id=$1 AND lease_id=$2 AND status='RUNNING' AND lease_until>now() RETURNING id`,
       [
         job.id,
         job.lease_id,

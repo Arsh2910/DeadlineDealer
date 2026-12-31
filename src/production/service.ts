@@ -27,6 +27,13 @@ const preferencesSchema = z
   })
   .strict();
 export { preferencesSchema };
+
+export class ReviewConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReviewConflictError";
+  }
+}
 type Message = {
   id: string;
   account_id: string;
@@ -434,12 +441,12 @@ export class Pipeline {
         !message ||
         !["REVIEW", "REJECTED", "FAILED"].includes(message.status)
       )
-        throw new Error("Item not reviewable");
+        throw new ReviewConflictError("Item not reviewable");
       const active = await client.query(
         "SELECT 1 FROM jobs WHERE message_id=$1 AND status IN ('QUEUED','RUNNING')",
         [messageId],
       );
-      if (active.rowCount) throw new Error("Wait for current job");
+      if (active.rowCount) throw new ReviewConflictError("Wait for current job");
       if (input.choice === "reject")
         await client.query(
           "UPDATE messages SET status='REJECTED' WHERE id=$1",
@@ -491,13 +498,13 @@ export class Pipeline {
           due_datetime: cancellation ? null : input.due || message.extraction?.due_datetime,
           timezone: cancellation ? null : input.timezone || message.extraction?.timezone || account.timezone,
         });
-        if (!extraction.action) throw new Error("No actionable deadline");
+        if (!extraction.action) throw new ReviewConflictError("No actionable deadline");
         if (
           extraction.action !== "cancellation" &&
           (!extraction.due_datetime ||
             Date.parse(extraction.due_datetime) <= Date.now())
         )
-          throw new Error("Future ISO date required");
+          throw new ReviewConflictError("Future ISO date required");
         await client.query(
           "UPDATE messages SET extraction=$2,error_code=NULL WHERE id=$1",
           [messageId, extraction],
@@ -511,14 +518,14 @@ export class Pipeline {
               [input.targetId ?? null, accountId],
             )
           ).rows[0];
-          if (!target) throw new Error("Choose an active deadline");
+          if (!target) throw new ReviewConflictError("Choose an active deadline");
           if (input.targetVersion === undefined || input.targetVersion !== target.version)
-            throw new Error("Target changed; refresh before confirming");
+            throw new ReviewConflictError("Target changed; refresh before confirming");
           const pending = await client.query(
             "SELECT 1 FROM jobs WHERE deadline_id=$1 AND status IN ('QUEUED','RUNNING')",
             [target.id],
           );
-          if (pending.rowCount) throw new Error("Another change is pending");
+          if (pending.rowCount) throw new ReviewConflictError("Another change is pending");
           await enqueue(client, {
             accountId,
             kind: "CALENDAR",
